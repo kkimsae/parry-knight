@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>PARRY KNIGHT</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#05060a;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{background:#0B0D12;box-shadow:0 0 60px rgba(0,0,0,.8);touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// ============================================================
+// PARRY KNIGHT - single file vanilla JS
+// ============================================================
+const CONST = {
+  LOGICAL_W: 960, LOGICAL_H: 540, GROUND_Y: 470,
+  ARENA_LEFT: 80, ARENA_RIGHT: 880,
+  PARRY_DURATION: 0.12, PARRY_EARLY_MS: 80, PARRY_LATE_MS: 40,
+  WHIFF_STUN_MS: 180, HITSTOP_MS: 0.06, SLOWMO_MS: 0.12, SLOWMO_SCALE: 0.25,
+  IFRAME_MS: 0.6, CAM_ZOOM_MS: 0.2,
+  PLAYER_SPEED: 320, PLAYER_ACCEL: 2400, PLAYER_FRICTION: 1800, PLAYER_SKID: 0.6,
+  PARRY_MOVE_MULT: 0.7, PLAYER_HP: 3, PLAYER_HBW: 22, PLAYER_HBH: 36,
+  MAX_ENEMIES: 4,
+  SPAWN_INTERVAL: (w) => Math.max(0.45, 1.6 - w * 0.08),
+  WAVE_BREATH_EVERY: 5, WAVE_BREATH_MS: 1.2, KILL_SPAWN_PULL_S: 0.4,
+  GRUNT: { telegraph: 0.7, hp: 1, speed: 110, dmg: 1, radius: 22, color: "#9aa3b0", strikeReach: 70, strikeMs: 0.09, knockback: 320 },
+  SPEAR:  { telegraph: 0.55, hp: 2, speed: 90, dmg: 1, w: 16, h: 70, color: "#3fb6c2", strikeReach: 320, strikeMs: 0.07, knockback: 260 },
+  LANCER: { telegraph: 1.0, hp: 3, speed: 760, dmg: 1, size: 46, color: "#9b5cff", strikeMs: 0.14, knockback: 520, wallBonus: 1 },
+  SHAKE_MAX: 26, SHAKE_DECAY: 14, SHAKE_STIFF: 90,
+  PAL: { bg:"#0B0D12", ground:"#1A1F2B", player:"#E8EEF7", telegraph:"#F5C542", strike:"#E23D3D", parry:"#7EE0FF", combo:"#FFE28A", moon:"#d8d2b8" },
+};
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+let scale = 1;
+function resize() {
+  scale = Math.min(window.innerWidth / CONST.LOGICAL_W, window.innerHeight / CONST.LOGICAL_H);
+  canvas.width = CONST.LOGICAL_W; canvas.height = CONST.LOGICAL_H;
+  canvas.style.width = (CONST.LOGICAL_W * scale) + "px";
+  canvas.style.height = (CONST.LOGICAL_H * scale) + "px";
+}
+window.addEventListener("resize", resize); resize();
+
+const clamp = (v,a,b) => v<a?a:v>b?b:v;
+const lerp = (a,b,t) => a+(b-a)*t;
+const rand = (a,b) => a+Math.random()*(b-a);
+const randi = (a,b) => Math.floor(rand(a,b));
+
+// ---- AUDIO (Web Audio only) ----
+const Audio = (() => {
+  let ctxA=null, muted=false, master=null;
+  function ensure(){
+    if(!ctxA){ ctxA=new (window.AudioContext||window.webkitAudioContext)(); master=ctxA.createGain(); master.gain.value=0.3; master.connect(ctxA.destination); }
+    if(ctxA.state==="suspended") ctxA.resume();
+  }
+  function blip(freq,dur,type="square",vol=0.6,slideTo=null){
+    if(muted||!ctxA) return;
+    const t=ctxA.currentTime, o=ctxA.createOscillator(), g=ctxA.createGain();
+    o.type=type; o.frequency.setValueAtTime(freq,t);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo),t+dur);
+    g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t+dur+0.02);
+  }
+  function noise(dur,vol=0.4,hp=800){
+    if(muted||!ctxA) return;
+    const t=ctxA.currentTime, len=Math.floor(ctxA.sampleRate*dur);
+    const buf=ctxA.createBuffer(1,len,ctxA.sampleRate), d=buf.getChannelData(0);
+    for(let i=0;i<len;i++) d[i]=(Math.random()*2-1)*(1-i/len);
+    const src=ctxA.createBufferSource(); src.buffer=buf;
+    const f=ctxA.createBiquadFilter(); f.type="highpass"; f.frequency.value=hp;
+    const g=ctxA.createGain(); g.gain.value=vol;
+    src.connect(f); f.connect(g); g.connect(master); src.start(t);
+  }
+  return {
+    init:ensure, setMute:(m)=>{muted=m;}, isMuted:()=>muted,
+    parry:()=>{blip(1400,0.06,"square",0.5,2400);noise(0.05,0.3,1500);},
+    hit:()=>{blip(160,0.22,"sawtooth",0.6,60);noise(0.12,0.4,200);},
+    whiff:()=>{blip(220,0.08,"triangle",0.3,140);},
+    kill:()=>{blip(420,0.18,"square",0.5,90);noise(0.1,0.3,400);},
+    wave:()=>{blip(523,0.09,"square",0.4);setTimeout(()=>blip(659,0.09,"square",0.4),90);setTimeout(()=>blip(784,0.12,"square",0.4),180);},
+    lancer:()=>{blip(80,0.4,"sawtooth",0.5,40);},
+  };
+})();
+
+// ---- INPUT ----
+const Input = { left:false, right:false, parryPressed:false, parryQueued:false, restart:false };
+window.addEventListener("keydown",(e)=>{
+  Audio.init();
+  const k=e.key.toLowerCase();
+  if(k==="a"||e.key==="ArrowLeft") Input.left=true;
+  if(k==="d"||e.key==="ArrowRight") Input.right=true;
+  if(k===" "||k==="spacebar"){ if(!Input.parryPressed) Input.parryQueued=true; Input.parryPressed=true; e.preventDefault(); }
+  if(k==="r") Input.restart=true;
+  if(k==="m") Audio.setMute(!Audio.isMuted());
+  if(Game.state==="title") Game.start();
+});
+window.addEventListener("keyup",(e)=>{
+  const k=e.key.toLowerCase();
+  if(k==="a"||e.key==="ArrowLeft") Input.left=false;
+  if(k==="d"||e.key==="ArrowRight") Input.right=false;
+  if(k===" "||k==="spacebar") Input.parryPressed=false;
+});
+canvas.addEventListener("mousedown",()=>{
+  Audio.init();
+  if(!Input.parryPressed) Input.parryQueued=true;
+  Input.parryPressed=true;
+  if(Game.state==="title") Game.start();
+});
+window.addEventListener("mouseup",()=>{ Input.parryPressed=false; });
+
+// ---- PARTICLES ----
+const particles = [];
+function spawnSparks(x,y,n,color,spd=360){
+  for(let i=0;i<n;i++){
+    const a=Math.random()*Math.PI*2, s=rand(spd*0.3,spd);
+    particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-60,life:rand(0.25,0.5),max:0.5,color,size:rand(2,4),grav:600,kind:"spark"});
+  }
+}
+function spawnDebris(x,y,n,color){
+  for(let i=0;i<n;i++){
+    const a=Math.random()*Math.PI*2, s=rand(80,280);
+    particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-200,life:rand(0.5,0.9),max:0.9,color,size:rand(3,6),grav:900,kind:"debris",rot:Math.random()*Math.PI,vr:rand(-8,8)});
+  }
+}
+function spawnComboShatter(x,y,color){
+  for(let i=0;i<14;i++){
+    const a=Math.random()*Math.PI*2, s=rand(120,320);
+    particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-120,life:rand(0.4,0.7),max:0.7,color,size:rand(3,5),grav:700,kind:"spark"});
+  }
+}
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i]; p.life-=dt;
+    if(p.life<=0){particles.splice(i,1);continue;}
+    p.vy+=p.grav*dt; p.x+=p.vx*dt; p.y+=p.vy*dt;
+    if(p.rot!==undefined) p.rot+=p.vr*dt;
+  }
+}
+function drawParticles(){
+  for(const p of particles){
+    ctx.globalAlpha=clamp(p.life/p.max,0,1);
+    ctx.fillStyle=p.color;
+    if(p.kind==="debris"){
+      ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.rot);
+      ctx.fillRect(-p.size,-p.size,p.size*2,p.size*2); ctx.restore();
+    } else {
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.size,0,Math.PI*2); ctx.fill();
+    }
+  }
+  ctx.globalAlpha=1;
+}
+
+// ---- SHAKE (spring) ----
+const shake={x:0,y:0,vx:0,vy:0,amp:0};
+function shakeUpdate(dt){
+  const k=CONST.SHAKE_STIFF, c=CONST.SHAKE_DECAY;
+  shake.vx+=(-k*shake.x-c*shake.vx)*dt;
+  shake.vy+=(-k*shake.y-c*shake.vy)*dt;
+  shake.x+=shake.vx*dt; shake.y+=shake.vy*dt;
+  shake.amp*=Math.exp(-dt*2.2);
+  if(shake.amp<0.05) shake.amp=0;
+}
+function shakeKick(power){
+  const a=Math.random()*Math.PI*2;
+  shake.vx+=Math.cos(a)*power; shake.vy+=Math.sin(a)*power;
+}
+
+// ---- TIME / CAMERA ----
+let timeScale=1, slowmoRemain=0, hitstopRemain=0;
+const cam={zoom:1,zoomTarget:1,zoomTimer:0};
+function triggerSlowmo(){ slowmoRemain=CONST.SLOWMO_MS; }
+function triggerHitstop(){ hitstopRemain=CONST.HITSTOP_MS; }
+function triggerZoomPunch(){ cam.zoomTarget=1.06; cam.zoomTimer=CONST.CAM_ZOOM_MS; }
+
+// ---- PLAYER ----
+const player = {
+  x: CONST.LOGICAL_W/2, y: CONST.GROUND_Y, vx:0, facing:1,
+  hp: CONST.PLAYER_HP, maxHp: CONST.PLAYER_HP,
+  state:"idle", stateT:0, iframe:0, afterimages:[], parryConnected:false,
+};
+function playerReset(){
+  player.x=CONST.LOGICAL_W/2; player.y=CONST.GROUND_Y; player.vx=0; player.facing=1;
+  player.hp=player.maxHp; player.state="idle"; player.stateT=0; player.iframe=0;
+  player.afterimages.length=0;
+}
+function playerTryParry(){
+  if(player.state==="stun"||player.state==="hurt"||player.state==="parry") return;
+  player.state="parry"; player.stateT=CONST.PARRY_DURATION;
+  player.parryConnected=false;
+  player.afterimages.push({x:player.x,y:player.y,facing:player.facing,life:0.18,max:0.18});
+}
+function playerUpdate(dt){
+  if(player.iframe>0) player.iframe-=dt;
+  if(player.stateT>0){
+    player.stateT-=dt;
+    if(player.stateT<=0){
+      if(player.state==="parry"){
+        // if no enemy was parried during this window, it's a whiff
+        if(!player.parryConnected) playerWhiff();
+        else { player.state="recover"; player.stateT=0.08; }
+      }
+      else if(player.state==="recover"){player.state="idle";player.stateT=0;}
+      else if(player.state==="stun"){player.state="idle";player.stateT=0;}
+      else if(player.state==="hurt"){player.state="idle";player.stateT=0;}
+    }
+  }
+  let move=0;
+  if(Input.left) move-=1;
+  if(Input.right) move+=1;
+  const canMove = player.state!=="stun" && player.state!=="hurt";
+  const mult = (player.state==="parry")?CONST.PARRY_MOVE_MULT:1;
+  if(canMove && move!==0){
+    const accel=CONST.PLAYER_ACCEL*mult;
+    if(Math.sign(move)!==Math.sign(player.vx)&&Math.abs(player.vx)>20)
+      player.vx += move*accel*(1+CONST.PLAYER_SKID)*dt;
+    else player.vx += move*accel*dt;
+    player.facing = move>0?1:-1;
+  } else {
+    const f=CONST.PLAYER_FRICTION*dt;
+    if(player.vx>0) player.vx=Math.max(0,player.vx-f);
+    else if(player.vx<0) player.vx=Math.min(0,player.vx+f);
+  }
+  player.vx=clamp(player.vx,-CONST.PLAYER_SPEED*mult,CONST.PLAYER_SPEED*mult);
+  player.x+=player.vx*dt;
+  if(player.x<CONST.ARENA_LEFT+16){player.x=CONST.ARENA_LEFT+16;player.vx=0;}
+  if(player.x>CONST.ARENA_RIGHT-16){player.x=CONST.ARENA_RIGHT-16;player.vx=0;}
+  // afterimages
+  for(let i=player.afterimages.length-1;i>=0;i--){
+    const a=player.afterimages[i]; a.life-=dt;
+    if(a.life<=0) player.afterimages.splice(i,1);
+  }
+}
+function playerWhiff(){
+  player.state="stun"; player.stateT=CONST.WHIFF_STUN_MS/1000;
+  Audio.whiff();
+}
+function playerHurt(){
+  if(player.iframe>0) return false;
+  player.hp-=1; player.iframe=CONST.IFRAME_MS;
+  player.state="hurt"; player.stateT=0.2;
+  shakeKick(14);
+  Audio.hit();
+  Game.vignetteT=0.4;
+  if(Game.combo>0){ spawnComboShatter(CONST.LOGICAL_W/2, 90, CONST.PAL.combo); Game.combo=0; }
+  return true;
+}
+function drawPlayer(){
+  // afterimages
+  for(const a of player.afterimages){
+    ctx.globalAlpha=clamp(a.life/a.max,0,1)*0.5;
+    ctx.fillStyle=CONST.PAL.parry;
+    ctx.beginPath(); ctx.arc(a.x,a.y-30,18,0,Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  const blink = player.iframe>0 && Math.floor(player.iframe*20)%2===0;
+  if(blink) ctx.globalAlpha=0.4;
+  // body
+  ctx.fillStyle=CONST.PAL.player;
+  ctx.beginPath(); ctx.arc(player.x,player.y-30,18,0,Math.PI*2); ctx.fill();
+  // head
+  ctx.fillRect(player.x-10,player.y-58,20,18);
+  // guard arc on parry
+  if(player.state==="parry"){
+    ctx.strokeStyle=CONST.PAL.parry; ctx.lineWidth=4;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y-30, 34, -Math.PI*0.7, -Math.PI*0.3);
+    ctx.stroke();
+    ctx.lineWidth=1;
+  }
+  ctx.globalAlpha=1;
+}
+
+// ---- ENEMIES ----
+const enemies = [];
+function makeEnemy(type, fromLeft){
+  const dir = fromLeft ? 1 : -1;
+  const spawnX = fromLeft ? CONST.ARENA_LEFT - 60 : CONST.ARENA_RIGHT + 60;
+  let e;
+  if(type==="grunt"){
+    e={type,x:spawnX,y:CONST.GROUND_Y,vx:CONST.GRUNT.speed*dir,dir,
+       hp:CONST.GRUNT.hp,maxHp:CONST.GRUNT.hp,r:CONST.GRUNT.radius,color:CONST.GRUNT.color,
+       state:"approach",t:0,def:CONST.GRUNT,flashT:0,knockVX:0};
+  } else if(type==="spear"){
+    e={type,x:spawnX,y:CONST.GROUND_Y,vx:CONST.SPEAR.speed*dir,dir,
+       hp:CONST.SPEAR.hp,maxHp:CONST.SPEAR.hp,w:CONST.SPEAR.w,h:CONST.SPEAR.h,color:CONST.SPEAR.color,
+       state:"approach",t:0,def:CONST.SPEAR,flashT:0,knockVX:0};
+  } else {
+    e={type,x:spawnX,y:CONST.GROUND_Y,vx:0,dir,
+       hp:CONST.LANCER.hp,maxHp:CONST.LANCER.hp,size:CONST.LANCER.size,color:CONST.LANCER.color,
+       state:"telegraph",t:0,def:CONST.LANCER,flashT:0,knockVX:0,charging:false};
+    Audio.lancer();
+  }
+  return e;
+}
+function enemyCenter(e){
+  if(e.type==="grunt") return {x:e.x,y:e.y-e.r};
+  if(e.type==="spear") return {x:e.x,y:e.y-e.h/2};
+  return {x:e.x,y:e.y-e.size};
+}
+function enemyUpdate(e, dt){
+  if(e.flashT>0) e.flashT-=dt;
+  if(e.knockVX!==0){
+    e.x+=e.knockVX*dt;
+    e.knockVX*=Math.exp(-dt*6);
+    if(Math.abs(e.knockVX)<5) e.knockVX=0;
+    if(e.x<CONST.ARENA_LEFT-80||e.x>CONST.ARENA_RIGHT+80) e.knockVX=0;
+  }
+  e.t+=dt;
+  if(e.type==="grunt"){
+    if(e.state==="approach"){
+      e.x+=e.vx*dt;
+      const c=enemyCenter(e);
+      if(Math.abs(c.x-player.x)<e.def.strikeReach){ e.state="telegraph"; e.t=0; }
+    } else if(e.state==="telegraph"){
+      if(e.t>=e.def.telegraph){ e.state="strike"; e.t=0; }
+    } else if(e.state==="strike"){
+      if(e.t<dt*1.5) tryStrikeHit(e);
+      if(e.t>=e.def.strikeMs){ e.state="recover"; e.t=0; }
+    } else if(e.state==="recover"){
+      if(e.t>=0.4){ e.state="approach"; e.t=0; e.vx=e.def.speed*e.dir; }
+    }
+  } else if(e.type==="spear"){
+    if(e.state==="approach"){
+      e.x+=e.vx*dt;
+      const c=enemyCenter(e);
+      if(Math.abs(c.x-player.x)<e.def.strikeReach && Math.sign(player.x-e.x)===e.dir){
+        e.state="telegraph"; e.t=0; e.vx=0;
+      }
+    } else if(e.state==="telegraph"){
+      if(e.t>=e.def.telegraph){ e.state="strike"; e.t=0; }
+    } else if(e.state==="strike"){
+      if(e.t<dt*1.5) tryStrikeHit(e);
+      if(e.t>=e.def.strikeMs){ e.state="recover"; e.t=0; }
+    } else if(e.state==="recover"){
+      if(e.t>=0.5){ e.state="approach"; e.t=0; e.dir=e.x<player.x?1:-1; e.vx=e.def.speed*e.dir; }
+    }
+  } else {
+    if(e.state==="telegraph"){
+      if(e.t>=e.def.telegraph){ e.state="strike"; e.t=0; e.charging=true; e.vx=e.def.speed*e.dir; }
+    } else if(e.state==="strike"){
+      e.x+=e.vx*dt;
+      tryStrikeHit(e);
+      if(e.x<CONST.ARENA_LEFT-100||e.x>CONST.ARENA_RIGHT+100){ if(e.charging){ e.charging=false; e.state="recover"; e.t=0; } }
+      if(e.t>=1.2){ e.state="recover"; e.t=0; }
+    } else if(e.state==="recover"){
+      e.vx*=Math.exp(-dt*4);
+      if(e.t>=0.6){ e.state="telegraph"; e.t=0; e.dir=e.x<player.x?1:-1; e.x=e.dir>0?CONST.ARENA_LEFT-60:CONST.ARENA_RIGHT+60; }
+    }
+  }
+}
+function tryStrikeHit(e){
+  const c=enemyCenter(e);
+  const dx=Math.abs(c.x-player.x);
+  let inRange=false;
+  if(e.type==="grunt") inRange = dx < e.def.strikeReach;
+  else if(e.type==="spear") inRange = dx < e.def.strikeReach;
+  else inRange = dx < e.size+30;
+  if(!inRange) return;
+  if(player.state==="parry") onPerfectParry(e);
+  else playerHurt();
+}
+function onPerfectParry(e){
+  player.parryConnected=true;
+  e.state="recover"; e.t=0;
+  if(e.type==="lancer"){ e.charging=false; e.vx=0; }
+  e.hp -= 1;
+  e.flashT=0.06;
+  const kbDir = e.dir>0 ? -1 : 1;
+  e.knockVX = e.def.knockback * kbDir;
+  triggerHitstop();
+  triggerSlowmo();
+  triggerZoomPunch();
+  shakeKick(clamp(8+Game.combo*1.5,8,CONST.SHAKE_MAX));
+  spawnSparks(player.x, player.y-30, randi(12,20), CONST.PAL.parry, 420);
+  Audio.parry();
+  Game.combo+=1;
+  if(Game.combo>Game.maxCombo) Game.maxCombo=Game.combo;
+  if(e.type==="lancer"){
+    const wallX = kbDir>0 ? CONST.ARENA_RIGHT : CONST.ARENA_LEFT;
+    if(Math.abs(e.x-wallX)<60){ e.hp -= CONST.LANCER.wallBonus; spawnSparks(e.x,e.y-30,10,CONST.PAL.strike,300); }
+  }
+  if(e.hp<=0) killEnemy(e);
+}
+function killEnemy(e){
+  e.state="dead";
+  const c=enemyCenter(e);
+  spawnDebris(c.x,c.y,8,e.color);
+  spawnSparks(c.x,c.y,10,CONST.PAL.parry,300);
+  Audio.kill();
+  Game.kills+=1;
+  Game.spawnPull += CONST.KILL_SPAWN_PULL_S;
+  const idx=enemies.indexOf(e);
+  if(idx>=0) enemies.splice(idx,1);
+}
+function drawEnemy(e){
+  const c=enemyCenter(e);
+  const flash = e.flashT>0;
+  if(e.state==="telegraph"){
+    const prog = clamp(e.t/e.def.telegraph,0,1);
+    ctx.strokeStyle=CONST.PAL.telegraph;
+    ctx.globalAlpha=0.4+0.5*prog;
+    ctx.lineWidth=3;
+    if(e.type==="lancer"){
+      const edgeX = e.dir>0?CONST.ARENA_LEFT:CONST.ARENA_RIGHT;
+      ctx.beginPath(); ctx.moveTo(edgeX,0); ctx.lineTo(edgeX,CONST.LOGICAL_H); ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.moveTo(c.x,c.y); ctx.lineTo(player.x,player.y-30); ctx.stroke();
+    }
+    ctx.globalAlpha=1; ctx.lineWidth=1;
+  }
+  if(e.state==="strike"){
+    ctx.strokeStyle=CONST.PAL.strike; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.moveTo(c.x,c.y); ctx.lineTo(player.x,player.y-30); ctx.stroke();
+    ctx.lineWidth=1;
+  }
+  ctx.fillStyle = flash ? "#ffffff" : e.color;
+  if(e.type==="grunt"){
+    ctx.beginPath(); ctx.arc(e.x,e.y-e.r,e.r,0,Math.PI*2); ctx.fill();
+    if(!flash){ ctx.fillStyle="#222"; ctx.beginPath(); ctx.arc(e.x+e.r*0.3*e.dir,e.y-e.r*0.9,e.r*0.18,0,Math.PI*2); ctx.fill(); }
+  } else if(e.type==="spear"){
+    ctx.fillRect(e.x-e.w/2,e.y-e.h,e.w,e.h);
+    ctx.beginPath();
+    ctx.moveTo(e.x+e.dir*e.w/2, e.y-e.h);
+    ctx.lineTo(e.x+e.dir*(e.w/2+14), e.y-e.h+e.h*0.5);
+    ctx.lineTo(e.x+e.dir*e.w/2, e.y);
+    ctx.fill();
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(e.x+e.dir*e.size, e.y);
+    ctx.lineTo(e.x-e.dir*e.size*0.6, e.y-e.size);
+    ctx.lineTo(e.x-e.dir*e.size*0.6, e.y+e.size*0.2);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+// ---- GAME ----
+const Game = {
+  state: "title",
+  wave: 1,
+  combo: 0,
+  maxCombo: 0,
+  kills: 0,
+  startTime: 0,
+  survivalTime: 0,
+  spawnTimer: 0,
+  breathTimer: 0,
+  inBreath: false,
+  waveBannerT: 0,
+  flashT: 0,
+  vignetteT: 0,
+  spawnPull: 0,
+  start(){
+    this.state="play";
+    this.wave=1; this.combo=0; this.maxCombo=0; this.kills=0;
+    this.startTime=performance.now(); this.survivalTime=0;
+    this.spawnTimer=0.8; this.breathTimer=0; this.inBreath=false;
+    this.waveBannerT=1.2; this.flashT=0; this.vignetteT=0; this.spawnPull=0;
+    enemies.length=0; particles.length=0;
+    playerReset();
+    Audio.wave();
+  },
+  reset(){
+    this.start();
+  },
+  die(){
+    this.state="dead";
+    if(this.combo>0) spawnComboShatter(CONST.LOGICAL_W/2, 120, CONST.PAL.combo);
+    this.combo=0;
+  },
+  pickType(){
+    if(this.wave<3) return "grunt";
+    if(this.wave<6) return Math.random()<0.6?"grunt":"spear";
+    const r=Math.random();
+    if(r<0.45) return "grunt";
+    if(r<0.8) return "spear";
+    return "lancer";
+  },
+  update(dt){
+    if(this.waveBannerT>0) this.waveBannerT-=dt;
+    if(this.flashT>0) this.flashT-=dt;
+    if(this.vignetteT>0) this.vignetteT-=dt;
+    if(this.state!=="play") return;
+    this.survivalTime=(performance.now()-this.startTime)/1000;
+
+    if(this.inBreath){
+      this.breathTimer-=dt;
+      if(this.breathTimer<=0){ this.inBreath=false; this.wave+=1; this.waveBannerT=1.2; Audio.wave(); }
+      return;
+    }
+
+    this.spawnTimer-=dt;
+    if(this.spawnTimer<=0 && enemies.length<CONST.MAX_ENEMIES){
+      enemies.push(makeEnemy(this.pickType(), Math.random()<0.5));
+      this.spawnTimer = CONST.SPAWN_INTERVAL(this.wave);
+      if(this.spawnPull>0){ this.spawnTimer=Math.max(0.3,this.spawnTimer-this.spawnPull); this.spawnPull=0; }
+    }
+
+    // wave advance by kills
+    if(this.kills>0 && this.kills>=this.wave*3){
+      if(this.wave%CONST.WAVE_BREATH_EVERY===0){
+        this.inBreath=true; this.breathTimer=CONST.WAVE_BREATH_MS;
+      } else {
+        this.wave+=1; this.waveBannerT=1.2; Audio.wave();
+      }
+    }
+
+    if(player.hp<=0) this.die();
+  },
+};
+
+// ---- MAIN LOOP ----
+let lastT=performance.now();
+function loop(now){
+  let dt=(now-lastT)/1000;
+  lastT=now;
+  if(dt>0.05) dt=0.05;
+
+  // time scale (slowmo + hitstop)
+  if(hitstopRemain>0){ hitstopRemain-=dt; timeScale=0; }
+  else if(slowmoRemain>0){ slowmoRemain-=dt; timeScale=CONST.SLOWMO_SCALE; }
+  else timeScale=1;
+  const wdt=dt*timeScale;
+
+  // camera zoom
+  if(cam.zoomTimer>0){
+    cam.zoomTimer-=dt;
+    cam.zoom=lerp(cam.zoom,cam.zoomTarget,clamp(dt*12,0,1));
+    if(cam.zoomTimer<=0) cam.zoomTarget=1;
+  } else {
+    cam.zoom=lerp(cam.zoom,1,clamp(dt*8,0,1));
+  }
+
+  shakeUpdate(dt);
+
+  // input: parry
+  if(Input.parryQueued){ Input.parryQueued=false; if(Game.state==="play") playerTryParry(); }
+  if(Input.restart){ Input.restart=false; if(Game.state==="play"||Game.state==="dead") Game.reset(); }
+
+  if(Game.state==="play"){
+    playerUpdate(wdt);
+    for(const e of enemies) enemyUpdate(e, wdt);
+    updateParticles(wdt);
+  } else {
+    updateParticles(dt);
+  }
+  Game.update(dt);
+
+  render();
+  requestAnimationFrame(loop);
+}
+
+function render(){
+  ctx.save();
+  ctx.fillStyle=CONST.PAL.bg;
+  ctx.fillRect(0,0,CONST.LOGICAL_W,CONST.LOGICAL_H);
+
+  // camera transform
+  ctx.translate(CONST.LOGICAL_W/2, CONST.LOGICAL_H/2);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-CONST.LOGICAL_W/2 + shake.x, -CONST.LOGICAL_H/2 + shake.y);
+
+  drawBackground();
+
+  if(Game.state!=="title"){
+    drawArena();
+    for(const e of enemies) drawEnemy(e);
+    drawPlayer();
+    drawParticles();
+  }
+  ctx.restore();
+
+  // overlays (no shake)
+  if(Game.flashT>0){
+    ctx.globalAlpha=clamp(Game.flashT*8,0,0.8);
+    ctx.fillStyle="#ffffff";
+    ctx.fillRect(0,0,CONST.LOGICAL_W,CONST.LOGICAL_H);
+    ctx.globalAlpha=1;
+  }
+  if(Game.vignetteT>0){
+    ctx.globalAlpha=clamp(Game.vignetteT*3,0,0.5);
+    const g=ctx.createRadialGradient(CONST.LOGICAL_W/2,CONST.LOGICAL_H/2,200,CONST.LOGICAL_W/2,CONST.LOGICAL_H/2,500);
+    g.addColorStop(0,"rgba(0,0,0,0)");
+    g.addColorStop(1,"rgba(200,30,30,0.9)");
+    ctx.fillStyle=g; ctx.fillRect(0,0,CONST.LOGICAL_W,CONST.LOGICAL_H);
+    ctx.globalAlpha=1;
+  }
+
+  if(Game.state==="title") drawTitle();
+  else if(Game.state==="play") drawHUD();
+  else drawDead();
+}
+
+function drawBackground(){
+  // moon
+  ctx.fillStyle=CONST.PAL.moon;
+  ctx.globalAlpha=0.8;
+  ctx.beginPath(); ctx.arc(720,140,70,0,Math.PI*2); ctx.fill();
+  ctx.globalAlpha=0.15;
+  ctx.beginPath(); ctx.arc(720,140,100,0,Math.PI*2); ctx.fill();
+  ctx.globalAlpha=1;
+  // dust
+  const t=performance.now()/1000;
+  ctx.fillStyle="rgba(200,200,220,0.15)";
+  for(let i=0;i<20;i++){
+    const x=(i*73+t*8)%CONST.LOGICAL_W;
+    const y=(i*41)%CONST.LOGICAL_H;
+    ctx.fillRect(x,y,2,2);
+  }
+}
+function drawArena(){
+  ctx.fillStyle=CONST.PAL.ground;
+  ctx.fillRect(CONST.ARENA_LEFT-20,CONST.GROUND_Y,CONST.ARENA_RIGHT-CONST.ARENA_LEFT+40,CONST.LOGICAL_H-CONST.GROUND_Y);
+  ctx.fillStyle="#2a3142";
+  ctx.fillRect(CONST.ARENA_LEFT-20,CONST.GROUND_Y,CONST.ARENA_RIGHT-CONST.ARENA_LEFT+40,4);
+  // walls
+  ctx.fillStyle="#10131c";
+  ctx.fillRect(0,0,CONST.ARENA_LEFT-20,CONST.LOGICAL_H);
+  ctx.fillRect(CONST.ARENA_RIGHT+20,0,CONST.LOGICAL_W-CONST.ARENA_RIGHT-20,CONST.LOGICAL_H);
+}
+function drawHUD(){
+  ctx.fillStyle="#fff";
+  ctx.font="bold 28px monospace";
+  ctx.textAlign="left";
+  // hearts
+  for(let i=0;i<player.maxHp;i++){
+    ctx.fillStyle = i<player.hp ? "#e23d3d" : "#333";
+    ctx.beginPath();
+    ctx.moveTo(30+i*30, 30);
+    ctx.lineTo(40+i*30, 18);
+    ctx.lineTo(50+i*30, 30);
+    ctx.lineTo(40+i*30, 42);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle="#fff";
+  ctx.font="bold 20px monospace";
+  ctx.textAlign="center";
+  ctx.fillText("WAVE "+Game.wave, CONST.LOGICAL_W/2, 36);
+  if(Game.combo>0){
+    ctx.fillStyle=CONST.PAL.combo;
+    ctx.font="bold 40px monospace";
+    ctx.fillText(Game.combo+"x", CONST.LOGICAL_W/2, 80);
+  }
+  ctx.textAlign="right";
+  ctx.fillStyle="#888";
+  ctx.font="16px monospace";
+  ctx.fillText("M:MUTE", CONST.LOGICAL_W-16, 28);
+  if(Game.waveBannerT>0){
+    ctx.globalAlpha=clamp(Game.waveBannerT,0,1);
+    ctx.fillStyle=CONST.PAL.parry;
+    ctx.font="bold 56px monospace";
+    ctx.textAlign="center";
+    ctx.fillText("WAVE "+Game.wave, CONST.LOGICAL_W/2, CONST.LOGICAL_H/2);
+    ctx.globalAlpha=1;
+  }
+}
+function drawTitle(){
+  ctx.fillStyle=CONST.PAL.player;
+  ctx.textAlign="center";
+  ctx.font="bold 72px monospace";
+  ctx.fillText("PARRY KNIGHT", CONST.LOGICAL_W/2, 220);
+  ctx.fillStyle=CONST.PAL.parry;
+  ctx.font="20px monospace";
+  ctx.fillText("SPACE TO PARRY", CONST.LOGICAL_W/2, 280);
+  ctx.fillStyle="#888";
+  ctx.fillText("A/D move   SPACE parry   M mute   R restart", CONST.LOGICAL_W/2, 320);
+  ctx.fillStyle="#555";
+  ctx.font="16px monospace";
+  ctx.fillText("press any key", CONST.LOGICAL_W/2, 380);
+}
+function drawDead(){
+  ctx.fillStyle=CONST.PAL.strike;
+  ctx.textAlign="center";
+  ctx.font="bold 64px monospace";
+  ctx.fillText("COMBO BROKEN", CONST.LOGICAL_W/2, 200);
+  ctx.fillStyle="#fff";
+  ctx.font="bold 28px monospace";
+  ctx.fillText("TIME  "+Game.survivalTime.toFixed(1)+"s", CONST.LOGICAL_W/2, 280);
+  ctx.fillText("MAX COMBO  "+Game.maxCombo, CONST.LOGICAL_W/2, 320);
+  ctx.fillText("KILLS  "+Game.kills, CONST.LOGICAL_W/2, 360);
+  ctx.fillStyle=CONST.PAL.parry;
+  ctx.font="bold 24px monospace";
+  ctx.fillText("R TO AGAIN", CONST.LOGICAL_W/2, 420);
+}
+
+// hook flash on parry
+const _origPerfect=onPerfectParry;
+onPerfectParry=function(e){ _origPerfect(e); Game.flashT=0.05; };
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
